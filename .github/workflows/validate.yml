@@ -1,0 +1,44 @@
+name: Validate workflows
+
+# On every PR / push: ensure committed workflow JSON is valid and canonical.
+# Runs on ALL PRs (no path filter) so it can be a REQUIRED status check without
+# blocking PRs that don't touch workflows/ — it just passes fast when there are
+# no workflow files. Leftover conflict markers => invalid JSON => fails here,
+# so no badly-resolved merge (wherever resolved) can land on master.
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Validate JSON syntax
+        run: |
+          for f in $(find workflows -name '*.json' -type f) $( [ -f datatables.json ] && echo datatables.json ); do
+            jq empty "$f" || { echo "::error file=$f::invalid JSON"; exit 1; }
+          done
+
+      - name: Check duplicate workflow ids
+        run: |
+          dups="$(find workflows -name '*.json' -type f ! -name 'folders.json' -exec jq -r '.id' {} + | sort | uniq -d)"
+          [ -z "$dups" ] || { echo "::error::duplicate workflow ids: $dups"; exit 1; }
+
+      - name: Check files are normalized
+        run: |
+          files="$(find workflows -name '*.json' -type f ! -name 'folders.json')"
+          [ -z "$files" ] && exit 0
+          ./vendor/n8n-sync/n8n-sync normalize $files
+          if ! git diff --quiet -- workflows/; then
+            echo "::error::Workflow files are not normalized. Run 'make normalize' (or 'make export') and commit."
+            git --no-pager diff -- workflows/
+            exit 1
+          fi

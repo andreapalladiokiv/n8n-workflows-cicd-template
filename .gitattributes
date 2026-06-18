@@ -1,0 +1,10 @@
+# Force LF + textual diffs so every dev produces byte-identical files.
+# This is what keeps 3-way merges on workflow JSON clean.
+#
+# merge=mergiraf -> structured (AST) 3-way merge for workflow JSON, so edits to
+# different keys/nodes merge automatically instead of line-conflicting. The
+# driver is registered per-clone by bin/setup.sh; if mergiraf isn't
+# installed/registered, git silently falls back to the line-based merge.
+workflows/*.json text eol=lf merge=mergiraf
+*.sh            text eol=lf
+*.jq            text eol=lf

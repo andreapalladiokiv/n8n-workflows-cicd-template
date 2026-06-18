@@ -1,0 +1,60 @@
+name: Deploy workflows to n8n
+
+# Deploy on push to master when workflows change (and manually via the Actions
+# tab). Runs vendor/n8n-sync/n8n-sync import against the remote n8n over SSH Docker
+# (DOCKER_HOST=ssh://...): the n8n CLI inside the container imports workflows
+# (preserving their git ids — which the REST API cannot do), publishes, sets
+# activation, seeds missing credential stubs. This is the SAME script that runs
+# locally (`make import`); only DOCKER_HOST differs.
+#
+# Secrets/vars (repo Settings):
+#   secret SSH_KEY          - private deploy key authorized on the remote host
+#   secret SSH_KNOWN_HOSTS  - ssh-keyscan of the remote host
+#   var    N8N_REMOTE_SSH   - user@host of the remote Docker daemon
+#   var    N8N_CONTAINER    - n8n container name on the remote
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'workflows/**'
+      - 'workflow-ids.json'
+      - 'vendor/**'
+      - '.github/workflows/deploy.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Avoid overlapping deploys.
+concurrency:
+  group: n8n-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Setup SSH (deploy key + known_hosts)
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "${{ secrets.SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Deploy (repo -> remote n8n, CLI over ssh)
+        env:
+          DOCKER_HOST: ssh://${{ vars.N8N_REMOTE_SSH }}
+          N8N_CONTAINER: ${{ vars.N8N_CONTAINER }}
+          N8N_PG_CONTAINER: ${{ vars.N8N_PG_CONTAINER }}
+          # Optional: target's public API key → live activation (no restart).
+          # Empty falls back to CLI activation (needs an n8n restart).
+          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
+        run: ./vendor/n8n-sync/n8n-sync import

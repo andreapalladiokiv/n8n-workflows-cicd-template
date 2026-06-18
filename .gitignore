@@ -1,0 +1,23 @@
+# Local secrets / config
+.env
+
+# Credential exports — may contain secrets. NEVER commit these.
+creds*.json
+credentials*.json
+*.creds.json
+
+# Temp export staging
+.export-tmp/
+
+# Vendored tools (fetched by bin/setup.sh — pinned, not committed)
+.bin/
+
+# Editor / OS
+.idea/
+*.log
+.DS_Store
+
+.mcp.json
+
+# Claude Code local settings
+.claude/settings.local.json

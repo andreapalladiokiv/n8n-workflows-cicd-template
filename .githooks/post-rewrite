@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Covers `git pull --rebase`. Same as post-merge: notify only, never auto-import
+# (use `make pull` for a safe sync). Drain stdin so git doesn't see a broken pipe.
+cat >/dev/null
+[ "${1:-}" = "rebase" ] || exit 0
+[ -n "${N8N_SYNC:-}" ] && exit 0
+changed="$(git diff --name-only ORIG_HEAD HEAD -- 'workflows/*.json' 2>/dev/null || true)"
+[ -z "$changed" ] && exit 0
+echo ""
+echo "ℹ️  Workflow files changed by this rebase. Sync local n8n safely: make pull"
+echo ""
