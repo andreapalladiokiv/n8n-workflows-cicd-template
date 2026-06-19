@@ -23,9 +23,11 @@ jobs:
 
       - name: Validate JSON syntax
         run: |
-          for f in $(find workflows -name '*.json' -type f) $( [ -f datatables.json ] && echo datatables.json ); do
+          # NUL-delimited — folder dirs are named "Name - (id)" and contain spaces.
+          while IFS= read -r -d '' f; do
             jq empty "$f" || { echo "::error file=$f::invalid JSON"; exit 1; }
-          done
+          done < <(find workflows -name '*.json' -type f -print0)
+          [ -f datatables.json ] && { jq empty datatables.json || { echo "::error file=datatables.json::invalid JSON"; exit 1; }; } || true
 
       - name: Check duplicate workflow ids
         run: |
@@ -34,9 +36,9 @@ jobs:
 
       - name: Check files are normalized
         run: |
-          files="$(find workflows -name '*.json' -type f ! -name 'folders.json')"
-          [ -z "$files" ] && exit 0
-          ./vendor/n8n-sync/n8n-sync normalize $files
+          mapfile -d '' files < <(find workflows -name '*.json' -type f ! -name 'folders.json' -print0)
+          [ "${#files[@]}" -eq 0 ] && exit 0
+          ./vendor/n8n-sync/n8n-sync normalize "${files[@]}"
           if ! git diff --quiet -- workflows/; then
             echo "::error::Workflow files are not normalized. Run 'make normalize' (or 'make export') and commit."
             git --no-pager diff -- workflows/

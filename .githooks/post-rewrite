@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Covers `git pull --rebase`. Same as post-merge: notify only, never auto-import
-# (use `make pull` for a safe sync). Drain stdin so git doesn't see a broken pipe.
+# Covers `git pull --rebase`: like post-merge, import changed workflows into the
+# LOCAL n8n. Drain stdin so git doesn't see a broken pipe. Skipped under `make pull`.
 cat >/dev/null
 [ "${1:-}" = "rebase" ] || exit 0
 [ -n "${N8N_SYNC:-}" ] && exit 0
-changed="$(git diff --name-only ORIG_HEAD HEAD -- 'workflows/*.json' 2>/dev/null || true)"
+ROOT="$(git rev-parse --show-toplevel)" || exit 0
+changed="$(git -C "$ROOT" diff --name-only ORIG_HEAD HEAD -- workflows workflow-ids.json 2>/dev/null || true)"
 [ -z "$changed" ] && exit 0
-echo ""
-echo "ℹ️  Workflow files changed by this rebase. Sync local n8n safely: make pull"
-echo ""
+echo "==> Workflow files changed by this rebase — importing into local n8n ..."
+( cd "$ROOT" && ./vendor/n8n-sync/n8n-sync import ) \
+  || echo "⚠ n8n-sync import failed — start n8n and run 'make import'." >&2
+exit 0

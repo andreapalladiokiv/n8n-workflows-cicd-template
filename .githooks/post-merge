@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# After a merge / `git pull`, just NOTIFY if workflow files changed — we do NOT
-# auto-import, because that would overwrite un-exported local n8n edits.
-# Use `make pull` for a safe sync (it exports your edits, merges, then imports).
-[ -n "${N8N_SYNC:-}" ] && exit 0   # suppressed when invoked from `make pull`
-changed="$(git diff --name-only ORIG_HEAD HEAD -- 'workflows/*.json' 2>/dev/null || true)"
+# After a merge / `git pull`: if workflow files changed, import them into the LOCAL
+# n8n so it tracks the repo. Skipped under `make pull` (N8N_SYNC guard — that runs
+# its own safe export→merge→import). NOTE: this pushes the repo state INTO your
+# local n8n; export any un-committed local UI edits first, or use `make pull`.
+[ -n "${N8N_SYNC:-}" ] && exit 0
+ROOT="$(git rev-parse --show-toplevel)" || exit 0
+changed="$(git -C "$ROOT" diff --name-only ORIG_HEAD HEAD -- workflows workflow-ids.json 2>/dev/null || true)"
 [ -z "$changed" ] && exit 0
-echo ""
-echo "ℹ️  Workflow files changed by this pull/merge."
-echo "    To sync your local n8n safely:  make pull"
-echo "    (exports your local edits, merges, then imports — nothing is lost)."
-echo ""
+echo "==> Workflow files changed by this pull — importing into local n8n ..."
+( cd "$ROOT" && ./vendor/n8n-sync/n8n-sync import ) \
+  || echo "⚠ n8n-sync import failed — start n8n and run 'make import'." >&2
+exit 0

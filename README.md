@@ -22,7 +22,7 @@ vendored here as a git submodule at `vendor/n8n-sync`.
 # 1. fork/clone, then pull the submodule + set up hooks + .env (generated key)
 make setup
 
-# 2. edit .env  ->  N8N_CONTAINER, N8N_PG_CONTAINER, N8N_API_KEY, (N8N_REMOTE_DOCKER_HOST)
+# 2. edit .env  ->  N8N_CONTAINER, N8N_API_KEY, (N8N_REMOTE_DOCKER_HOST)
 
 # 3. local sandbox
 make up                    # n8n at http://localhost:5678  (+ Postgres)
@@ -55,10 +55,14 @@ this repo manages. Empty = all — a safety check refuses to mirror an entire
 | secret | `N8N_API_KEY` | the remote n8n's public API key (live activation) |
 | var | `N8N_REMOTE_SSH` | `user@host` of the remote Docker daemon |
 | var | `N8N_CONTAINER` | n8n container name on the remote |
-| var | `N8N_PG_CONTAINER` | its Postgres container name |
 
 `.github/workflows/validate.yml` checks every PR: valid JSON, no duplicate ids,
 files normalized.
+
+`.github/workflows/sync-scope.yml` — when a **PR** changes `workflow-ids.json`
+(add ids you want to manage), it exports those workflows from the remote n8n and
+**appends a commit with the pulled definitions to the same PR**. Review scope +
+workflows together, then merge. Same secrets/vars as deploy.
 
 ## Layout
 
@@ -71,7 +75,7 @@ workflow-ids.json       ← scope: ids this repo manages (empty = all)
 vendor/n8n-sync/        the sync utility (git submodule → andreapalladiokiv/n8n-sync)
 bin/setup.sh            one-time dev setup (submodule init, hooks, .env, mergiraf)
 .githooks/              pre-commit normalize; post-merge/rewrite reminders
-.github/workflows/      deploy (push → remote) + validate (PRs)
+.github/workflows/      deploy (push → remote), validate (PRs), sync-scope (scope change → PR)
 ```
 
 ## Requirements

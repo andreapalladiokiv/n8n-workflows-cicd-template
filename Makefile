@@ -10,7 +10,7 @@ ifeq ($(OS),Windows_NT)
 
 else
 
-.PHONY: help setup up down restart logs ps export import export-remote import-remote pull normalize reset
+.PHONY: help setup up down restart logs ps export import export-remote import-remote pull normalize projects reset
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -51,6 +51,9 @@ pull: ## Safe sync (LOCAL): export local edits, git pull (3-way merge), then imp
 
 normalize: ## Re-normalize all workflow JSON in place
 	./vendor/n8n-sync/n8n-sync normalize
+
+projects: ## List the target's n8n projects (pick an id for N8N_PROJECT_ID)
+	./vendor/n8n-sync/n8n-sync projects
 
 reset: ## DANGER: stop and delete all data (volumes)
 	docker compose down -v

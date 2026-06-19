@@ -1,0 +1,59 @@
+name: Sync scoped workflows into the PR
+
+# When a PR changes workflow-ids.json (you added/removed ids this repo manages),
+# export those workflows FROM the remote n8n and APPEND a commit with the pulled,
+# normalized definitions to the SAME PR branch. Review everything together in one
+# PR, then merge. Nothing is pushed to n8n — this only updates the repo.
+on:
+  pull_request:
+    paths:
+      - 'workflow-ids.json'
+
+# Need write access to push the appended commit back to the PR branch.
+permissions:
+  contents: write
+
+concurrency:
+  group: n8n-scope-sync-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pull:
+    # Same-repo PRs only: fork PRs get a read-only token and no secrets, so they
+    # can neither reach the remote nor push back. Those you sync manually.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref }}     # the PR branch, so we can push to it
+          submodules: true
+
+      - name: Install jq
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Setup SSH (deploy key + known_hosts)
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "${{ secrets.SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Export scoped workflows from the remote n8n
+        env:
+          DOCKER_HOST: ssh://${{ vars.N8N_REMOTE_SSH }}
+          N8N_CONTAINER: ${{ vars.N8N_CONTAINER }}
+        run: ./vendor/n8n-sync/n8n-sync export
+
+      - name: Append pulled workflows to the PR branch
+        run: |
+          git add -A workflows/                      # stage first — new files are untracked
+          if git diff --cached --quiet -- workflows/; then
+            echo "No workflow changes to add — repo already matches the remote for this scope."
+            exit 0
+          fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Sync workflows pulled from remote (workflow-ids.json scope)"
+          git push origin "HEAD:${{ github.head_ref }}"
