@@ -3,6 +3,8 @@
 # canonical form. This is the linchpin of clean merges: if both developers
 # commit canonical JSON, git's 3-way merge only sees real changes and
 # conflicts stay small and readable.
+#
+# Uses node + the n8n-sync engine (npm: @andreapalladiokiv/n8n-sync) — no jq.
 set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
@@ -10,19 +12,19 @@ ROOT="$(git rev-parse --show-toplevel)"
 mapfile -t files < <(git diff --cached --name-only --diff-filter=ACM -- 'workflows/*.json')
 [ "${#files[@]}" -eq 0 ] && exit 0
 
-command -v jq >/dev/null 2>&1 || { echo "pre-commit: 'jq' is required" >&2; exit 1; }
+command -v node >/dev/null 2>&1 || { echo "pre-commit: 'node' is required" >&2; exit 1; }
 
 for f in "${files[@]}"; do
   abs="$ROOT/$f"
   [ -f "$abs" ] || continue
 
-  if ! jq empty "$abs" >/dev/null 2>&1; then
+  if ! node -e 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))' "$abs" >/dev/null 2>&1; then
     echo "pre-commit: ✗ invalid JSON in $f — aborting commit" >&2
     exit 1
   fi
 
   before="$(cat "$abs")"
-  "$ROOT/vendor/n8n-sync/n8n-sync" normalize "$abs"
+  "$ROOT/bin/n8n-sync" normalize "$abs"
   after="$(cat "$abs")"
 
   if [ "$before" != "$after" ]; then

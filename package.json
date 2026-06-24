@@ -1,0 +1,8 @@
+{
+  "name": "n8n-workflows-cicd-template",
+  "private": true,
+  "description": "Version-controlled n8n workflows; synced via @andreapalladiokiv/n8n-sync (the TS engine, from GitHub Packages).",
+  "devDependencies": {
+    "@andreapalladiokiv/n8n-sync": "1.0.0"
+  }
+}

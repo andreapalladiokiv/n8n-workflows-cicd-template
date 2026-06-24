@@ -8,6 +8,6 @@ ROOT="$(git rev-parse --show-toplevel)" || exit 0
 changed="$(git -C "$ROOT" diff --name-only ORIG_HEAD HEAD -- workflows workflow-ids.json 2>/dev/null || true)"
 [ -z "$changed" ] && exit 0
 echo "==> Workflow files changed by this rebase — importing into local n8n ..."
-( cd "$ROOT" && ./vendor/n8n-sync/n8n-sync import ) \
+( cd "$ROOT" && ./bin/n8n-sync import ) \
   || echo "⚠ n8n-sync import failed — start n8n and run 'make import'." >&2
 exit 0

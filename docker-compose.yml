@@ -1,8 +1,9 @@
 name: n8n
 
 # Local n8n sandbox for developing the workflows this repo version-controls.
-# Stock n8n image + Postgres. The sync tooling (vendor/n8n-sync) talks to the
-# `n8n` container over `docker exec`, so keep the service/container name `n8n`.
+# Stock n8n image + Postgres. The n8n-sync engine runs INSIDE the `n8n` container
+# (`bin/n8n-sync` docker-cp's the bundle in + `docker exec`s it), so keep the
+# service/container name `n8n`.
 #
 # Single-process (regular) mode for simplicity. Need queue mode (separate worker
 # + webhook processes + Redis)? Add EXECUTIONS_MODE=queue and the extra services.
@@ -10,7 +11,10 @@ name: n8n
 services:
   postgres:
     image: ${POSTGRES_IMAGE:-postgres:16}
-    # Fixed name so the folder-sync psql step hits the same container local & remote.
+    # Fixed name for local-sandbox stability. n8n reaches Postgres via the compose
+    # service name (DB_POSTGRESDB_HOST: postgres); the folder/activation SQL itself
+    # runs INSIDE the n8n container via node + the bundled pg module (n8n's own
+    # DB_POSTGRESDB_* env), not psql against this container.
     container_name: ${N8N_PG_CONTAINER:-n8n-postgres}
     restart: unless-stopped
     environment:

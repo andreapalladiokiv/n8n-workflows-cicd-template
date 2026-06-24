@@ -1,24 +1,30 @@
 name: Deploy workflows to n8n
 
-# Deploy on push to master when workflows change (and manually via the Actions
-# tab). Runs vendor/n8n-sync/n8n-sync import against the remote n8n over SSH Docker
-# (DOCKER_HOST=ssh://...): the n8n CLI inside the container imports workflows
-# (preserving their git ids — which the REST API cannot do), publishes, sets
-# activation, seeds missing credential stubs. This is the SAME script that runs
-# locally (`make import`); only DOCKER_HOST differs.
+# Deploy on push to master when workflows change (and manually via the Actions tab).
+# Installs n8n-sync from GitHub Packages, then runs it INSIDE the remote n8n container
+# over a DOCKER_HOST=ssh:// tunnel: `docker cp` the bundle in + `docker exec node`. The
+# engine uses the container's own `n8n` CLI, `pg`, DB_POSTGRESDB_* env and the REST API
+# on localhost — ids preserved (the REST API can't create-with-id), folders + activation
+# via in-container SQL. The bundle is copied in per run; bake n8n-sync into your image to
+# skip that and call `docker exec <c> n8n-sync import` directly.
 #
 # Secrets/vars (repo Settings):
-#   secret SSH_KEY          - private deploy key authorized on the remote host
-#   secret SSH_KNOWN_HOSTS  - ssh-keyscan of the remote host
-#   var    N8N_REMOTE_SSH   - user@host of the remote Docker daemon
-#   var    N8N_CONTAINER    - n8n container name on the remote
+#   secret SSH_KEY            - private deploy key authorized on the remote host
+#   secret SSH_KNOWN_HOSTS    - ssh-keyscan of the remote host
+#   secret N8N_API_KEY        - target's public API key (live activation; optional)
+#   secret GH_PACKAGES_TOKEN  - PAT with read:packages, to install @andreapalladiokiv/n8n-sync
+#   var    N8N_REMOTE_SSH     - user@host of the remote Docker daemon
+#   var    N8N_CONTAINER      - n8n container name on the remote
+#   var    N8N_PROJECT_ID     - (optional) project that owns imported workflows + folders
 on:
   push:
     branches: [master]
     paths:
       - 'workflows/**'
       - 'workflow-ids.json'
-      - 'vendor/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.npmrc'
       - '.github/workflows/deploy.yml'
   workflow_dispatch:
 
@@ -35,11 +41,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
 
-      - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install n8n-sync (GitHub Packages)
+        run: |
+          npm install --no-audit --no-fund
+          cp node_modules/@andreapalladiokiv/n8n-sync/dist/n8n-sync.mjs n8n-sync.mjs
+          test -f n8n-sync.mjs
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
 
       - name: Setup SSH (deploy key + known_hosts)
         run: |
@@ -49,11 +62,25 @@ jobs:
           printf '%s\n' "${{ secrets.SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
-      - name: Deploy (repo -> remote n8n, CLI over ssh)
+      - name: Import (repo -> remote n8n; engine runs INSIDE the container)
         env:
           DOCKER_HOST: ssh://${{ vars.N8N_REMOTE_SSH }}
           N8N_CONTAINER: ${{ vars.N8N_CONTAINER }}
-          # Optional: target's public API key → live activation (no restart).
-          # Empty falls back to CLI activation (needs an n8n restart).
+          N8N_PROJECT_ID: ${{ vars.N8N_PROJECT_ID }}
           N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
-        run: ./vendor/n8n-sync/n8n-sync import
+        run: |
+          set -e
+          # docker cp/exec operate on the remote daemon via DOCKER_HOST=ssh://.
+          # rm as root (-u 0): docker cp lands root-owned files node can't remove.
+          docker exec -u 0 "$N8N_CONTAINER" rm -rf /tmp/n8n-sync
+          docker exec -u node "$N8N_CONTAINER" mkdir -p /tmp/n8n-sync
+          docker cp n8n-sync.mjs "$N8N_CONTAINER":/tmp/n8n-sync/n8n-sync.mjs
+          docker cp workflows "$N8N_CONTAINER":/tmp/n8n-sync/workflows
+          docker cp workflow-ids.json "$N8N_CONTAINER":/tmp/n8n-sync/workflow-ids.json
+          docker exec -u node \
+            -e WORKFLOWS_DIR=/tmp/n8n-sync/workflows \
+            -e SCOPE_FILE=/tmp/n8n-sync/workflow-ids.json \
+            ${N8N_PROJECT_ID:+-e N8N_PROJECT_ID="$N8N_PROJECT_ID"} \
+            ${N8N_API_KEY:+-e N8N_API_KEY="$N8N_API_KEY"} \
+            "$N8N_CONTAINER" node /tmp/n8n-sync/n8n-sync.mjs import
+          docker exec -u 0 "$N8N_CONTAINER" rm -rf /tmp/n8n-sync

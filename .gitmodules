@@ -1,3 +1,0 @@
-[submodule "vendor/n8n-sync"]
-	path = vendor/n8n-sync
-	url = https://github.com/andreapalladiokiv/n8n-sync

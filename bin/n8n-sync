@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Local/remote n8n-sync runner — replaces the old vendored bash script / git submodule.
+#
+# The TS engine is installed from GitHub Packages (npm: @andreapalladiokiv/n8n-sync)
+# and run against an n8n container, mirroring the GitHub Actions:
+#   - normalize              : on the host (pure JSON canonicalization)
+#   - export/import/projects : INSIDE the n8n container (it needs the n8n CLI + pg),
+#                              by docker-cp'ing the bundle in and `docker exec`-ing it.
+#
+# Remote: set N8N_SYNC_REMOTE=1 (+ N8N_REMOTE_DOCKER_HOST=ssh://user@host in .env) to
+# tunnel the docker commands to a remote daemon over SSH — same engine, only the Docker
+# endpoint differs. `make export-remote` / `import-remote` set this for you.
+#
+# Requires the engine installed: `npm install` (needs NODE_AUTH_TOKEN = a read:packages PAT).
+set -euo pipefail
+
+cmd="${1:-}"; [ -n "$cmd" ] && shift || true
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+# Load .env (N8N_CONTAINER, N8N_PROJECT_ID, N8N_API_KEY, N8N_REMOTE_DOCKER_HOST, ...).
+set -a; [ -f .env ] && . ./.env; set +a
+
+BUNDLE="node_modules/@andreapalladiokiv/n8n-sync/dist/n8n-sync.mjs"
+if [ ! -f "$BUNDLE" ]; then
+  echo "n8n-sync is not installed — run 'npm install' (needs NODE_AUTH_TOKEN = a read:packages PAT)." >&2
+  exit 1
+fi
+: "${N8N_CONTAINER:=n8n}"
+: "${WORKFLOWS_DIR:=workflows}"
+: "${SCOPE_FILE:=workflow-ids.json}"
+
+# Remote mode: point the docker commands at a remote daemon over SSH (same engine,
+# only the Docker endpoint differs). `docker cp`/`docker exec` honor DOCKER_HOST.
+if [ -n "${N8N_SYNC_REMOTE:-}" ]; then
+  [ -n "${N8N_REMOTE_DOCKER_HOST:-}" ] || { echo "N8N_SYNC_REMOTE=1 but N8N_REMOTE_DOCKER_HOST is empty (set ssh://user@host in .env)." >&2; exit 1; }
+  export DOCKER_HOST="$N8N_REMOTE_DOCKER_HOST"
+fi
+
+run_in_container() {
+  # rm as root (-u 0): docker cp lands root-owned files node can't remove from a root-owned dir.
+  docker exec -u 0    "$N8N_CONTAINER" rm -rf /tmp/n8n-sync
+  docker exec -u node "$N8N_CONTAINER" mkdir -p /tmp/n8n-sync/workflows
+  docker cp "$BUNDLE" "$N8N_CONTAINER":/tmp/n8n-sync/n8n-sync.mjs
+  [ -f "$SCOPE_FILE" ] && docker cp "$SCOPE_FILE" "$N8N_CONTAINER":/tmp/n8n-sync/workflow-ids.json || true
+  [ "$1" = import ] && docker cp "$WORKFLOWS_DIR/." "$N8N_CONTAINER":/tmp/n8n-sync/workflows
+  docker exec -u node \
+    -e WORKFLOWS_DIR=/tmp/n8n-sync/workflows \
+    -e SCOPE_FILE=/tmp/n8n-sync/workflow-ids.json \
+    ${N8N_PROJECT_ID:+-e N8N_PROJECT_ID="$N8N_PROJECT_ID"} \
+    ${N8N_API_KEY:+-e N8N_API_KEY="$N8N_API_KEY"} \
+    "$N8N_CONTAINER" node /tmp/n8n-sync/n8n-sync.mjs "$@"
+  if [ "$1" = export ]; then
+    tmp="$(mktemp -d)"
+    docker cp "$N8N_CONTAINER":/tmp/n8n-sync/workflows/. "$tmp/"
+    rsync -a --delete --exclude='.gitkeep' "$tmp"/ "$WORKFLOWS_DIR"/
+    rm -rf "$tmp"
+  fi
+  docker exec -u 0 "$N8N_CONTAINER" rm -rf /tmp/n8n-sync
+}
+
+case "$cmd" in
+  normalize)                 exec node "$BUNDLE" normalize "$@" ;;
+  export|import|projects)    run_in_container "$cmd" "$@" ;;
+  ""|help|-h|--help)         echo "usage: bin/n8n-sync {normalize|export|import|projects} [args]   (N8N_SYNC_REMOTE=1 = remote)" >&2
+                             [ "$cmd" = "" ] && exit 2 || exit 0 ;;
+  *)                         exec node "$BUNDLE" "$cmd" "$@" ;;  # host-side pass-through (--version, hook-path, …)
+esac

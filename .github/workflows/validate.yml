@@ -4,7 +4,14 @@ name: Validate workflows
 # Runs on ALL PRs (no path filter) so it can be a REQUIRED status check without
 # blocking PRs that don't touch workflows/ — it just passes fast when there are
 # no workflow files. Leftover conflict markers => invalid JSON => fails here,
-# so no badly-resolved merge (wherever resolved) can land on master.
+# so no badly-resolved merge can land on master.
+#
+# Toolchain: the n8n-sync engine installed from GitHub Packages + node — NO jq.
+# `n8n-sync normalize` rewrites each file to canonical form in place (and parses
+# it, so it doubles as a JSON-syntax check); a leftover git diff means the commit
+# wasn't normalized. JSON-syntax + duplicate-id guards run in node.
+#
+# Secret: GH_PACKAGES_TOKEN (read:packages PAT) to install @andreapalladiokiv/n8n-sync.
 on:
   pull_request:
   push:
@@ -14,31 +21,53 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v4
         with:
-          submodules: true
+          node-version: 22
 
-      - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
+      - name: Install n8n-sync (GitHub Packages)
+        run: npm install --no-audit --no-fund
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
 
-      - name: Validate JSON syntax
+      - name: Validate JSON syntax + duplicate ids (node, no jq)
         run: |
-          # NUL-delimited — folder dirs are named "Name - (id)" and contain spaces.
-          while IFS= read -r -d '' f; do
-            jq empty "$f" || { echo "::error file=$f::invalid JSON"; exit 1; }
-          done < <(find workflows -name '*.json' -type f -print0)
-          [ -f datatables.json ] && { jq empty datatables.json || { echo "::error file=datatables.json::invalid JSON"; exit 1; }; } || true
-
-      - name: Check duplicate workflow ids
-        run: |
-          dups="$(find workflows -name '*.json' -type f ! -name 'folders.json' -exec jq -r '.id' {} + | sort | uniq -d)"
-          [ -z "$dups" ] || { echo "::error::duplicate workflow ids: $dups"; exit 1; }
+          node - <<'NODE'
+          const fs = require('fs'), path = require('path');
+          function walk(dir) {
+            const out = [];
+            for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+              const p = path.join(dir, e.name);
+              if (e.isDirectory()) out.push(...walk(p));
+              else if (e.name.endsWith('.json')) out.push(p);
+            }
+            return out;
+          }
+          const files = fs.existsSync('workflows') ? walk('workflows') : [];
+          if (fs.existsSync('datatables.json')) files.push('datatables.json');
+          let bad = false;
+          const ids = new Map();
+          for (const f of files) {
+            let j;
+            try { j = JSON.parse(fs.readFileSync(f, 'utf8')); }
+            catch (e) { console.log(`::error file=${f}::invalid JSON: ${e.message}`); bad = true; continue; }
+            const base = path.basename(f);
+            if (base === 'folders.json' || f === 'datatables.json') continue;
+            if (j && j.id != null) {
+              if (ids.has(j.id)) { console.log(`::error file=${f}::duplicate workflow id ${j.id} (also ${ids.get(j.id)})`); bad = true; }
+              else ids.set(j.id, f);
+            }
+          }
+          process.exit(bad ? 1 : 0);
+          NODE
 
       - name: Check files are normalized
         run: |
           mapfile -d '' files < <(find workflows -name '*.json' -type f ! -name 'folders.json' -print0)
           [ "${#files[@]}" -eq 0 ] && exit 0
-          ./vendor/n8n-sync/n8n-sync normalize "${files[@]}"
+          node node_modules/@andreapalladiokiv/n8n-sync/dist/n8n-sync.mjs normalize "${files[@]}"
           if ! git diff --quiet -- workflows/; then
             echo "::error::Workflow files are not normalized. Run 'make normalize' (or 'make export') and commit."
             git --no-pager diff -- workflows/

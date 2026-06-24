@@ -13,10 +13,16 @@ fi
 git config core.hooksPath .githooks
 echo "✓ git hooksPath -> .githooks"
 
-chmod +x .githooks/* bin/setup.sh 2>/dev/null || true
+chmod +x .githooks/* bin/* 2>/dev/null || true
 
-# Pull the n8n-sync utility (git submodule at vendor/n8n-sync).
-git submodule update --init --recursive 2>/dev/null && echo "✓ n8n-sync submodule ready (vendor/n8n-sync)" || echo "• run: git submodule update --init"
+# Install the n8n-sync engine from GitHub Packages (npm: @andreapalladiokiv/n8n-sync).
+# Needs NODE_AUTH_TOKEN (a read:packages PAT) in the env or your ~/.npmrc; the repo
+# .npmrc points the @andreapalladiokiv scope at npm.pkg.github.com.
+if [ -n "${NODE_AUTH_TOKEN:-}" ] || grep -qs 'npm.pkg.github.com' "${HOME}/.npmrc" 2>/dev/null; then
+  npm install --no-audit --no-fund && echo "✓ n8n-sync installed (@andreapalladiokiv/n8n-sync)"
+else
+  echo "• set NODE_AUTH_TOKEN (a read:packages PAT), then run 'npm install' to get n8n-sync"
+fi
 
 # --- mergiraf: structured JSON merge driver, pinned & vendored into ./.bin ---
 # Fetched per-clone so it does NOT depend on a globally installed mergiraf

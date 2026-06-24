@@ -2,8 +2,11 @@ name: Sync scoped workflows into the PR
 
 # When a PR changes workflow-ids.json (you added/removed ids this repo manages),
 # export those workflows FROM the remote n8n and APPEND a commit with the pulled,
-# normalized definitions to the SAME PR branch. Review everything together in one
-# PR, then merge. Nothing is pushed to n8n — this only updates the repo.
+# normalized definitions to the SAME PR branch. Review everything together in one PR,
+# then merge. Nothing is pushed to n8n — this only updates the repo.
+#
+# The export runs INSIDE the remote container (over DOCKER_HOST=ssh://): the rebuilt
+# scope tree is `docker cp`'d back to the runner and committed. No jq.
 on:
   pull_request:
     paths:
@@ -27,10 +30,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.head_ref }}     # the PR branch, so we can push to it
-          submodules: true
 
-      - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install n8n-sync (GitHub Packages)
+        run: |
+          npm install --no-audit --no-fund
+          cp node_modules/@andreapalladiokiv/n8n-sync/dist/n8n-sync.mjs n8n-sync.mjs
+          test -f n8n-sync.mjs
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+
+      # Refuse to mirror the whole instance into the PR if the scope is empty.
+      - name: Guard non-empty scope (node, no jq)
+        run: |
+          node -e 'const s=JSON.parse(require("fs").readFileSync("workflow-ids.json","utf8"));const n=(s.workflows||[]).length;if(!n){console.log("::error::workflow-ids.json has no ids — refusing to mirror the whole instance into the PR.");process.exit(1)}'
 
       - name: Setup SSH (deploy key + known_hosts)
         run: |
@@ -40,11 +56,26 @@ jobs:
           printf '%s\n' "${{ secrets.SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
-      - name: Export scoped workflows from the remote n8n
+      - name: Export scoped workflows from the remote n8n (in-container)
         env:
           DOCKER_HOST: ssh://${{ vars.N8N_REMOTE_SSH }}
           N8N_CONTAINER: ${{ vars.N8N_CONTAINER }}
-        run: ./vendor/n8n-sync/n8n-sync export
+        run: |
+          set -e
+          docker exec -u 0 "$N8N_CONTAINER" rm -rf /tmp/n8n-sync
+          docker exec -u node "$N8N_CONTAINER" mkdir -p /tmp/n8n-sync/workflows
+          docker cp n8n-sync.mjs "$N8N_CONTAINER":/tmp/n8n-sync/n8n-sync.mjs
+          docker cp workflow-ids.json "$N8N_CONTAINER":/tmp/n8n-sync/workflow-ids.json
+          docker exec -u node \
+            -e WORKFLOWS_DIR=/tmp/n8n-sync/workflows \
+            -e SCOPE_FILE=/tmp/n8n-sync/workflow-ids.json \
+            "$N8N_CONTAINER" node /tmp/n8n-sync/n8n-sync.mjs export
+          # Copy the rebuilt scope tree out of the remote container, then mirror into ./workflows.
+          rm -rf /tmp/exported && mkdir -p /tmp/exported
+          docker cp "$N8N_CONTAINER":/tmp/n8n-sync/workflows/. /tmp/exported
+          docker exec -u 0 "$N8N_CONTAINER" rm -rf /tmp/n8n-sync
+          rsync -a --delete --exclude='.gitkeep' /tmp/exported/ workflows/
+          rm -rf /tmp/exported
 
       - name: Append pulled workflows to the PR branch
         run: |

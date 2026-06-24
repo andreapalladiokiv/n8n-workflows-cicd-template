@@ -10,14 +10,17 @@ ifeq ($(OS),Windows_NT)
 
 else
 
-.PHONY: help setup up down restart logs ps export import export-remote import-remote pull normalize projects reset
+.PHONY: help setup install up down restart logs ps export import export-remote import-remote pull normalize projects reset
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
 	  awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
 
-setup: ## One-time setup: submodule + git hooks + .env (generated key) + mergiraf
+setup: ## One-time setup: git hooks + npm install (n8n-sync) + .env (generated key) + mergiraf
 	./bin/setup.sh
+
+install: ## Install the n8n-sync engine from GitHub Packages (needs NODE_AUTH_TOKEN = read:packages PAT)
+	npm install
 
 up: ## Start the local n8n sandbox (UI at http://localhost:5678)
 	docker compose up -d
@@ -35,25 +38,27 @@ ps: ## Show container status
 	docker compose ps
 
 export: ## n8n -> repo, LOCAL (normalized, pruned folder mirror)
-	./vendor/n8n-sync/n8n-sync export
+	./bin/n8n-sync export
 
 import: ## repo -> n8n, LOCAL (import + folders + credential-aware activation)
-	./vendor/n8n-sync/n8n-sync import
+	./bin/n8n-sync import
 
-export-remote: ## n8n -> repo, REMOTE (N8N_REMOTE_DOCKER_HOST)
-	./vendor/n8n-sync/n8n-sync export --remote
+export-remote: ## n8n -> repo, REMOTE (DOCKER_HOST=$N8N_REMOTE_DOCKER_HOST, ssh://user@host)
+	N8N_SYNC_REMOTE=1 ./bin/n8n-sync export
 
-import-remote: ## repo -> n8n, REMOTE (N8N_REMOTE_DOCKER_HOST)
-	./vendor/n8n-sync/n8n-sync import --remote
+import-remote: ## repo -> n8n, REMOTE (DOCKER_HOST=$N8N_REMOTE_DOCKER_HOST, ssh://user@host)
+	N8N_SYNC_REMOTE=1 ./bin/n8n-sync import
 
 pull: ## Safe sync (LOCAL): export local edits, git pull (3-way merge), then import
-	./vendor/n8n-sync/n8n-sync pull
+	./bin/n8n-sync export
+	N8N_SYNC=1 git pull --no-rebase
+	./bin/n8n-sync import
 
 normalize: ## Re-normalize all workflow JSON in place
-	./vendor/n8n-sync/n8n-sync normalize
+	./bin/n8n-sync normalize
 
 projects: ## List the target's n8n projects (pick an id for N8N_PROJECT_ID)
-	./vendor/n8n-sync/n8n-sync projects
+	./bin/n8n-sync projects
 
 reset: ## DANGER: stop and delete all data (volumes)
 	docker compose down -v
