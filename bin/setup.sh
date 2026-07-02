@@ -16,12 +16,33 @@ echo "✓ git hooksPath -> .githooks"
 chmod +x .githooks/* bin/* 2>/dev/null || true
 
 # Install the n8n-sync engine from GitHub Packages (npm: @andreapalladiokiv/n8n-sync).
-# Needs NODE_AUTH_TOKEN (a read:packages PAT) in the env or your ~/.npmrc; the repo
-# .npmrc points the @andreapalladiokiv scope at npm.pkg.github.com.
+# GitHub Packages requires a token even for PUBLIC packages — any GitHub account's own
+# PAT with the read:packages scope works, no collaborator access on the repo needed.
+# Prompt for one interactively if it's missing; persist to ~/.npmrc so future installs
+# (in this repo or any other using the scope) don't ask again.
+if [ -z "${NODE_AUTH_TOKEN:-}" ] && ! grep -qs 'npm.pkg.github.com' "${HOME}/.npmrc" 2>/dev/null; then
+  if [ -t 0 ]; then
+    echo ""
+    echo "n8n-sync (@andreapalladiokiv/n8n-sync) installs from GitHub Packages, which needs a"
+    echo "token even though the package is public. Create one (read:packages scope) at:"
+    echo "  https://github.com/settings/tokens/new?scopes=read:packages&description=n8n-sync"
+    read -rsp "Paste the token (or press Enter to skip): " NODE_AUTH_TOKEN
+    echo ""
+    if [ -n "$NODE_AUTH_TOKEN" ]; then
+      printf '//npm.pkg.github.com/:_authToken=%s\n' "$NODE_AUTH_TOKEN" >> "${HOME}/.npmrc"
+      chmod 600 "${HOME}/.npmrc" 2>/dev/null || true
+      export NODE_AUTH_TOKEN
+      echo "✓ token saved to ~/.npmrc (covers all npm.pkg.github.com installs, not just this repo)"
+    fi
+  else
+    echo "• non-interactive shell — set NODE_AUTH_TOKEN (a read:packages PAT) and re-run"
+  fi
+fi
+
 if [ -n "${NODE_AUTH_TOKEN:-}" ] || grep -qs 'npm.pkg.github.com' "${HOME}/.npmrc" 2>/dev/null; then
   npm install --no-audit --no-fund && echo "✓ n8n-sync installed (@andreapalladiokiv/n8n-sync)"
 else
-  echo "• set NODE_AUTH_TOKEN (a read:packages PAT), then run 'npm install' to get n8n-sync"
+  echo "• skipped — set NODE_AUTH_TOKEN (a read:packages PAT), then run 'npm install' to get n8n-sync"
 fi
 
 # --- mergiraf: structured JSON merge driver, pinned & vendored into ./.bin ---

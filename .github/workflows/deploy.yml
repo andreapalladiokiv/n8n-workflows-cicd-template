@@ -1,21 +1,23 @@
 name: Deploy workflows to n8n
 
-# Deploy on push to master when workflows change (and manually via the Actions tab).
-# Installs n8n-sync from GitHub Packages, then runs it INSIDE the remote n8n container
-# over a DOCKER_HOST=ssh:// tunnel: `docker cp` the bundle in + `docker exec node`. The
-# engine uses the container's own `n8n` CLI, `pg`, DB_POSTGRESDB_* env and the REST API
-# on localhost — ids preserved (the REST API can't create-with-id), folders + activation
-# via in-container SQL. The bundle is copied in per run; bake n8n-sync into your image to
-# skip that and call `docker exec <c> n8n-sync import` directly.
+# Deploy on push to master when workflows change (and manually via the Actions
+# tab). The runner installs the n8n-sync engine from GitHub Packages, scp's its
+# `dist/` + the workflows to the n8n host, then runs it INSIDE the n8n container via
+# `docker exec`. n8n-sync 2.x runs IN-PROCESS: `preload.cjs` (via NODE_OPTIONS)
+# registers the `n8n n8n-sync:*` commands into n8n's own CLI, which reuse n8n's OWN
+# DataSource + ImportService — no standalone bundle, no `pg`, no `jq`, no `psql`, no
+# REST. So the runner needs neither a docker CLI nor a DOCKER_HOST SSH tunnel.
+#
+# The dist is `docker cp`'d into the container per run. Once n8n-sync is baked into
+# your own n8n image, drop the cp/rm and just `docker exec <c> n8n n8n-sync:import`.
 #
 # Secrets/vars (repo Settings):
 #   secret SSH_KEY            - private deploy key authorized on the remote host
-#   secret SSH_KNOWN_HOSTS    - ssh-keyscan of the remote host
-#   secret N8N_API_KEY        - target's public API key (live activation; optional)
 #   secret GH_PACKAGES_TOKEN  - PAT with read:packages, to install @andreapalladiokiv/n8n-sync
-#   var    N8N_REMOTE_SSH     - user@host of the remote Docker daemon
+#   var    N8N_REMOTE_SSH     - user@host of the remote n8n host
 #   var    N8N_CONTAINER      - n8n container name on the remote
 #   var    N8N_PROJECT_ID     - (optional) project that owns imported workflows + folders
+#   var    SSH_USER           - (optional) ssh user on the remote host, defaults to root
 on:
   push:
     branches: [master]
@@ -46,41 +48,63 @@ jobs:
         with:
           node-version: 22
 
+      # Install the engine from GitHub Packages (.npmrc points the scope there;
+      # NODE_AUTH_TOKEN authenticates) and stage its whole dist/ for scp. n8n's own
+      # modules (typeorm/pg) are resolved at runtime from n8n's node_modules INSIDE
+      # the container — the engine bundles none of them.
       - name: Install n8n-sync (GitHub Packages)
         run: |
           npm install --no-audit --no-fund
-          cp node_modules/@andreapalladiokiv/n8n-sync/dist/n8n-sync.mjs n8n-sync.mjs
-          test -f n8n-sync.mjs
+          cp -r node_modules/@andreapalladiokiv/n8n-sync/dist n8n-sync-dist
+          test -f n8n-sync-dist/preload.cjs
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
 
-      - name: Setup SSH (deploy key + known_hosts)
-        run: |
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          printf '%s\n' "${{ secrets.SSH_KEY }}" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          printf '%s\n' "${{ secrets.SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
-          chmod 644 ~/.ssh/known_hosts
+      # Stage the engine dist + workflows on the host. rm: wipe stale files first so
+      # workflows removed from git don't linger and get re-imported.
+      - name: Copy n8n-sync engine + workflows to the remote host
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ vars.N8N_REMOTE_SSH }}
+          username: ${{ vars.SSH_USER || 'root' }}
+          key: ${{ secrets.SSH_KEY }}
+          rm: true
+          target: /tmp/n8n-deploy
+          source: "n8n-sync-dist,workflows,workflow-ids.json"
 
-      - name: Import (repo -> remote n8n; engine runs INSIDE the container)
+      - name: Import (repo -> n8n; runs IN-PROCESS inside the n8n container)
+        uses: appleboy/ssh-action@v1
         env:
-          DOCKER_HOST: ssh://${{ vars.N8N_REMOTE_SSH }}
           N8N_CONTAINER: ${{ vars.N8N_CONTAINER }}
           N8N_PROJECT_ID: ${{ vars.N8N_PROJECT_ID }}
-          N8N_API_KEY: ${{ secrets.N8N_API_KEY }}
-        run: |
-          set -e
-          # docker cp/exec operate on the remote daemon via DOCKER_HOST=ssh://.
-          # rm as root (-u 0): docker cp lands root-owned files node can't remove.
-          docker exec -u 0 "$N8N_CONTAINER" rm -rf /tmp/n8n-sync
-          docker exec -u node "$N8N_CONTAINER" mkdir -p /tmp/n8n-sync
-          docker cp n8n-sync.mjs "$N8N_CONTAINER":/tmp/n8n-sync/n8n-sync.mjs
-          docker cp workflows "$N8N_CONTAINER":/tmp/n8n-sync/workflows
-          docker cp workflow-ids.json "$N8N_CONTAINER":/tmp/n8n-sync/workflow-ids.json
-          docker exec -u node \
-            -e WORKFLOWS_DIR=/tmp/n8n-sync/workflows \
-            -e SCOPE_FILE=/tmp/n8n-sync/workflow-ids.json \
-            ${N8N_PROJECT_ID:+-e N8N_PROJECT_ID="$N8N_PROJECT_ID"} \
-            ${N8N_API_KEY:+-e N8N_API_KEY="$N8N_API_KEY"} \
-            "$N8N_CONTAINER" node /tmp/n8n-sync/n8n-sync.mjs import
-          docker exec -u 0 "$N8N_CONTAINER" rm -rf /tmp/n8n-sync
+        with:
+          host: ${{ vars.N8N_REMOTE_SSH }}
+          username: ${{ vars.SSH_USER || 'root' }}
+          key: ${{ secrets.SSH_KEY }}
+          command_timeout: 30m
+          # Forward these into the remote shell (appleboy passes ONLY listed names).
+          envs: N8N_CONTAINER,N8N_PROJECT_ID
+          script: |
+            set -e
+            cd /tmp/n8n-deploy
+            # Copy the engine dist + workflow tree INTO the n8n container, then run the
+            # in-process import: `preload.cjs` (NODE_OPTIONS) registers `n8n n8n-sync:import`,
+            # which reuses the container's own DataSource + ImportService and its own
+            # DB_POSTGRESDB_*/N8N_ENCRYPTION_KEY env (inherited by exec). No `pg`, no REST;
+            # in-process activation registers triggers in the CLI's own process — a single
+            # (non-queue-mode) n8n main only picks them up after a restart.
+            # rm runs as root (-u 0): `docker cp` lands root-owned files that the `node`
+            # user cannot remove from a root-owned dir.
+            docker exec -u 0 "$N8N_CONTAINER" rm -rf /tmp/n8n-sync
+            docker exec -u node "$N8N_CONTAINER" mkdir -p /tmp/n8n-sync/dist
+            docker cp n8n-sync-dist/. "$N8N_CONTAINER":/tmp/n8n-sync/dist
+            docker cp workflows "$N8N_CONTAINER":/tmp/n8n-sync/workflows
+            docker cp workflow-ids.json "$N8N_CONTAINER":/tmp/n8n-sync/workflow-ids.json
+            docker exec -u node \
+              -e NODE_OPTIONS="--require /tmp/n8n-sync/dist/preload.cjs" \
+              -e WORKFLOWS_DIR=/tmp/n8n-sync/workflows \
+              -e SCOPE_FILE=/tmp/n8n-sync/workflow-ids.json \
+              ${N8N_PROJECT_ID:+-e N8N_PROJECT_ID="$N8N_PROJECT_ID"} \
+              "$N8N_CONTAINER" n8n n8n-sync:import
+            docker exec -u 0 "$N8N_CONTAINER" rm -rf /tmp/n8n-sync
+            rm -rf /tmp/n8n-deploy

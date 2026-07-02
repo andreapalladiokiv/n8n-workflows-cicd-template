@@ -1,35 +1,48 @@
 name: Sync scoped workflows into the PR
 
-# When a PR changes workflow-ids.json (you added/removed ids this repo manages),
-# export those workflows FROM the remote n8n and APPEND a commit with the pulled,
-# normalized definitions to the SAME PR branch. Review everything together in one PR,
-# then merge. Nothing is pushed to n8n — this only updates the repo.
+# When a PUSH to a feature branch changes workflow-ids.json (you added/removed ids
+# this repo manages), export those workflows FROM the n8n instance and APPEND a
+# commit with the pulled, normalized definitions to that SAME branch (shows up in
+# the open PR). Nothing is pushed to n8n — this only updates the repo.
 #
-# The export runs INSIDE the remote container (over DOCKER_HOST=ssh://): the rebuilt
-# scope tree is `docker cp`'d back to the runner and committed. No jq.
+# Triggered on `push` (NOT pull_request) on purpose: push `paths` is evaluated on
+# the PUSH's own diff, so this fires ONLY when a push actually touches
+# workflow-ids.json. The bot's appended commit changes workflows/** only (and is
+# pushed with GITHUB_TOKEN), so it never re-triggers this workflow — no loop. It's
+# also inherently fork-safe: a `push` event only fires in the repo the push happens
+# in, so a fork's own pushes never reach this workflow (or its secrets) at all —
+# unlike `pull_request`, which fires in THIS repo even for fork-authored PRs.
+#
+# The runner installs n8n-sync from GitHub Packages and scp's its `dist/` to the n8n
+# host. The export runs INSIDE the n8n container IN-PROCESS (`preload.cjs` via
+# NODE_OPTIONS registers `n8n n8n-sync:export`, reusing n8n's own DataSource — no
+# `pg`, no REST). The freshly rebuilt scope tree is `docker cp`'d out to the host,
+# then rsync'd BACK to be committed. No jq.
+#
+# Secrets/vars: SSH_KEY; GH_PACKAGES_TOKEN (read:packages PAT). var N8N_REMOTE_SSH /
+# N8N_CONTAINER / SSH_USER (optional, defaults to root) below.
 on:
-  pull_request:
+  push:
+    branches-ignore:
+      - master
     paths:
       - 'workflow-ids.json'
 
-# Need write access to push the appended commit back to the PR branch.
+# Need write access to push the appended commit back to the branch.
 permissions:
   contents: write
 
 concurrency:
-  group: n8n-scope-sync-${{ github.event.pull_request.number }}
+  group: n8n-scope-sync-${{ github.ref_name }}
   cancel-in-progress: true
 
 jobs:
   pull:
-    # Same-repo PRs only: fork PRs get a read-only token and no secrets, so they
-    # can neither reach the remote nor push back. Those you sync manually.
-    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ github.head_ref }}     # the PR branch, so we can push to it
+          ref: ${{ github.ref_name }}     # the branch, so we can push back to it
 
       - uses: actions/setup-node@v4
         with:
@@ -38,8 +51,8 @@ jobs:
       - name: Install n8n-sync (GitHub Packages)
         run: |
           npm install --no-audit --no-fund
-          cp node_modules/@andreapalladiokiv/n8n-sync/dist/n8n-sync.mjs n8n-sync.mjs
-          test -f n8n-sync.mjs
+          cp -r node_modules/@andreapalladiokiv/n8n-sync/dist n8n-sync-dist
+          test -f n8n-sync-dist/preload.cjs
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
 
@@ -48,37 +61,63 @@ jobs:
         run: |
           node -e 'const s=JSON.parse(require("fs").readFileSync("workflow-ids.json","utf8"));const n=(s.workflows||[]).length;if(!n){console.log("::error::workflow-ids.json has no ids — refusing to mirror the whole instance into the PR.");process.exit(1)}'
 
-      - name: Setup SSH (deploy key + known_hosts)
-        run: |
-          mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          printf '%s\n' "${{ secrets.SSH_KEY }}" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          printf '%s\n' "${{ secrets.SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
-          chmod 644 ~/.ssh/known_hosts
+      # Send the engine dist + the (changed) scope file to the host.
+      - name: Copy n8n-sync engine + scope to the remote host
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ vars.N8N_REMOTE_SSH }}
+          username: ${{ vars.SSH_USER || 'root' }}
+          key: ${{ secrets.SSH_KEY }}
+          rm: true
+          target: /tmp/n8n-scope
+          source: "n8n-sync-dist,workflow-ids.json"
 
-      - name: Export scoped workflows from the remote n8n (in-container)
+      - name: Export scoped workflows inside the n8n container
+        uses: appleboy/ssh-action@v1
         env:
-          DOCKER_HOST: ssh://${{ vars.N8N_REMOTE_SSH }}
           N8N_CONTAINER: ${{ vars.N8N_CONTAINER }}
-        run: |
-          set -e
-          docker exec -u 0 "$N8N_CONTAINER" rm -rf /tmp/n8n-sync
-          docker exec -u node "$N8N_CONTAINER" mkdir -p /tmp/n8n-sync/workflows
-          docker cp n8n-sync.mjs "$N8N_CONTAINER":/tmp/n8n-sync/n8n-sync.mjs
-          docker cp workflow-ids.json "$N8N_CONTAINER":/tmp/n8n-sync/workflow-ids.json
-          docker exec -u node \
-            -e WORKFLOWS_DIR=/tmp/n8n-sync/workflows \
-            -e SCOPE_FILE=/tmp/n8n-sync/workflow-ids.json \
-            "$N8N_CONTAINER" node /tmp/n8n-sync/n8n-sync.mjs export
-          # Copy the rebuilt scope tree out of the remote container, then mirror into ./workflows.
-          rm -rf /tmp/exported && mkdir -p /tmp/exported
-          docker cp "$N8N_CONTAINER":/tmp/n8n-sync/workflows/. /tmp/exported
-          docker exec -u 0 "$N8N_CONTAINER" rm -rf /tmp/n8n-sync
-          rsync -a --delete --exclude='.gitkeep' /tmp/exported/ workflows/
-          rm -rf /tmp/exported
+        with:
+          host: ${{ vars.N8N_REMOTE_SSH }}
+          username: ${{ vars.SSH_USER || 'root' }}
+          key: ${{ secrets.SSH_KEY }}
+          command_timeout: 30m
+          envs: N8N_CONTAINER
+          script: |
+            set -e
+            cd /tmp/n8n-scope
+            # Run the in-process export: `preload.cjs` (NODE_OPTIONS) registers
+            # `n8n n8n-sync:export`, which reuses n8n's own DataSource and writes the
+            # in-scope workflows into WORKFLOWS_DIR (inside the container); we then copy
+            # them back out. rm runs as root (-u 0): `docker cp` lands root-owned files
+            # that the `node` user cannot remove from a root-owned dir.
+            docker exec -u 0 "$N8N_CONTAINER" rm -rf /tmp/n8n-sync
+            docker exec -u node "$N8N_CONTAINER" mkdir -p /tmp/n8n-sync/dist /tmp/n8n-sync/workflows
+            docker cp n8n-sync-dist/. "$N8N_CONTAINER":/tmp/n8n-sync/dist
+            docker cp workflow-ids.json "$N8N_CONTAINER":/tmp/n8n-sync/workflow-ids.json
+            docker exec -u node \
+              -e NODE_OPTIONS="--require /tmp/n8n-sync/dist/preload.cjs" \
+              -e WORKFLOWS_DIR=/tmp/n8n-sync/workflows \
+              -e SCOPE_FILE=/tmp/n8n-sync/workflow-ids.json \
+              "$N8N_CONTAINER" n8n n8n-sync:export
+            # Copy the freshly-rebuilt scope tree out to the host for rsync-back.
+            rm -rf /tmp/n8n-scope/workflows && mkdir -p /tmp/n8n-scope/workflows
+            docker cp "$N8N_CONTAINER":/tmp/n8n-sync/workflows/. /tmp/n8n-scope/workflows
+            docker exec -u 0 "$N8N_CONTAINER" rm -rf /tmp/n8n-sync
 
-      - name: Append pulled workflows to the PR branch
+      - name: Pull exported workflows back, append to the branch
+        env:
+          SSH_KEY: ${{ secrets.SSH_KEY }}
+          REMOTE: ${{ vars.SSH_USER || 'root' }}@${{ vars.N8N_REMOTE_SSH }}
         run: |
+          printf '%s\n' "$SSH_KEY" > /tmp/scope_key && chmod 600 /tmp/scope_key
+          SSH_OPTS="-i /tmp/scope_key -o StrictHostKeyChecking=no"
+          # Mirror the host's freshly-rebuilt scope into the checkout (so removed
+          # workflows propagate too), then drop the staging dir on the host.
+          rsync -az --delete --exclude='.gitkeep' -e "ssh $SSH_OPTS" \
+            "$REMOTE:/tmp/n8n-scope/workflows/" workflows/
+          ssh $SSH_OPTS "$REMOTE" 'rm -rf /tmp/n8n-scope'
+          rm -f /tmp/scope_key
+
           git add -A workflows/                      # stage first — new files are untracked
           if git diff --cached --quiet -- workflows/; then
             echo "No workflow changes to add — repo already matches the remote for this scope."
@@ -87,4 +126,4 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "Sync workflows pulled from remote (workflow-ids.json scope)"
-          git push origin "HEAD:${{ github.head_ref }}"
+          git push origin "HEAD:${{ github.ref_name }}"

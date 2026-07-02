@@ -1,0 +1,120 @@
+name: Deploy workflows to n8n (STAGE)
+
+# MANUAL promotion of the repo's workflows to a STAGE n8n instance.
+#
+# Stage is a GATED promotion — it never runs on push. Trigger it from the Actions
+# tab once the same workflows are green on your default deploy (deploy.yml). The
+# import mechanism is IDENTICAL to deploy.yml: install the n8n-sync 2.x engine from
+# GitHub Packages, scp its `dist/` + the workflows to the STAGE host, then run the
+# in-process `n8n n8n-sync:import` INSIDE the container via `docker exec`. Only the
+# target host / container / project differ — and those come from the `stage` GitHub
+# Environment so they are scoped and auditable.
+#
+# One-time setup — repo Settings -> Environments -> `stage`:
+#   secret SSH_KEY               - private deploy key authorized on the STAGE n8n host
+#                                  (may be the same value as your default env's key, or stage-specific)
+#   secret GH_PACKAGES_TOKEN     - PAT with read:packages (install @andreapalladiokiv/n8n-sync)
+#   var    N8N_REMOTE_SSH        - user@host of the STAGE n8n host
+#   var    N8N_CONTAINER         - n8n container name on STAGE
+#   var    N8N_PROJECT_ID        - (optional) project that owns the workflows + folders on STAGE
+#                                  (find it with `make projects` against the stage host)
+#   var    SSH_USER              - (optional) ssh user on the STAGE host, defaults to root
+# Adding a required reviewer to the `stage` environment turns this into an
+# approval-gated promotion (recommended).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never let two stage imports overlap.
+concurrency:
+  group: n8n-deploy-stage
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    # Scopes SSH_KEY / GH_PACKAGES_TOKEN / N8N_* to stage and enables an optional
+    # required-reviewer approval gate on the environment.
+    environment: stage
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Guard: a missing host/container would deploy nowhere (or somewhere wrong) with a
+      # confusing error deep in the import step. Fail fast with a clear message instead.
+      - name: Check stage config
+        run: |
+          test -n "${{ vars.N8N_REMOTE_SSH }}" || {
+            echo "::error::N8N_REMOTE_SSH is not set on the 'stage' environment."
+            echo "Set it in repo Settings -> Environments -> stage."
+            exit 1
+          }
+          test -n "${{ vars.N8N_CONTAINER }}" || {
+            echo "::error::N8N_CONTAINER is not set on the 'stage' environment."
+            echo "Set it in repo Settings -> Environments -> stage."
+            exit 1
+          }
+
+      # Install the engine from GitHub Packages (.npmrc points the scope there;
+      # NODE_AUTH_TOKEN authenticates) and stage its whole dist/ for scp. n8n's own
+      # modules (typeorm/pg) are resolved at runtime from n8n's node_modules INSIDE
+      # the container — the engine bundles none of them.
+      - name: Install n8n-sync (GitHub Packages)
+        run: |
+          npm install --no-audit --no-fund
+          cp -r node_modules/@andreapalladiokiv/n8n-sync/dist n8n-sync-dist
+          test -f n8n-sync-dist/preload.cjs
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+
+      # Stage the engine dist + workflows on the VM. rm: wipe stale files first so
+      # workflows removed from git don't linger on the VM and get re-imported.
+      - name: Copy n8n-sync engine + workflows to the STAGE host
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ vars.N8N_REMOTE_SSH }}
+          username: ${{ vars.SSH_USER || 'root' }}
+          key: ${{ secrets.SSH_KEY }}
+          rm: true
+          target: /tmp/n8n-deploy
+          source: "n8n-sync-dist,workflows,workflow-ids.json"
+
+      - name: Import (repo -> STAGE n8n; runs IN-PROCESS inside the n8n container)
+        uses: appleboy/ssh-action@v1
+        env:
+          N8N_CONTAINER: ${{ vars.N8N_CONTAINER }}
+          N8N_PROJECT_ID: ${{ vars.N8N_PROJECT_ID }}
+        with:
+          host: ${{ vars.N8N_REMOTE_SSH }}
+          username: ${{ vars.SSH_USER || 'root' }}
+          key: ${{ secrets.SSH_KEY }}
+          command_timeout: 30m
+          # Forward these into the remote shell (appleboy passes ONLY listed names).
+          envs: N8N_CONTAINER,N8N_PROJECT_ID
+          script: |
+            set -e
+            cd /tmp/n8n-deploy
+            # Copy the engine dist + workflow tree INTO the n8n container, then run the
+            # in-process import: `preload.cjs` (NODE_OPTIONS) registers `n8n n8n-sync:import`,
+            # which reuses the container's own DataSource + ImportService and its own
+            # DB_POSTGRESDB_*/N8N_ENCRYPTION_KEY env (inherited by exec). No `pg`, no REST.
+            # rm runs as root (-u 0): `docker cp` lands root-owned files that the `node`
+            # user cannot remove from a root-owned dir.
+            docker exec -u 0 "$N8N_CONTAINER" rm -rf /tmp/n8n-sync
+            docker exec -u node "$N8N_CONTAINER" mkdir -p /tmp/n8n-sync/dist
+            docker cp n8n-sync-dist/. "$N8N_CONTAINER":/tmp/n8n-sync/dist
+            docker cp workflows "$N8N_CONTAINER":/tmp/n8n-sync/workflows
+            docker cp workflow-ids.json "$N8N_CONTAINER":/tmp/n8n-sync/workflow-ids.json
+            docker exec -u node \
+              -e NODE_OPTIONS="--require /tmp/n8n-sync/dist/preload.cjs" \
+              -e WORKFLOWS_DIR=/tmp/n8n-sync/workflows \
+              -e SCOPE_FILE=/tmp/n8n-sync/workflow-ids.json \
+              ${N8N_PROJECT_ID:+-e N8N_PROJECT_ID="$N8N_PROJECT_ID"} \
+              "$N8N_CONTAINER" n8n n8n-sync:import
+            docker exec -u 0 "$N8N_CONTAINER" rm -rf /tmp/n8n-sync
+            rm -rf /tmp/n8n-deploy

@@ -10,7 +10,7 @@ ifeq ($(OS),Windows_NT)
 
 else
 
-.PHONY: help setup install up down restart logs ps export import export-remote import-remote pull normalize projects reset
+.PHONY: help setup install up down restart logs ps export import export-remote import-remote pull normalize projects creds-load creds-export reset
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -22,7 +22,8 @@ setup: ## One-time setup: git hooks + npm install (n8n-sync) + .env (generated k
 install: ## Install the n8n-sync engine from GitHub Packages (needs NODE_AUTH_TOKEN = read:packages PAT)
 	npm install
 
-up: ## Start the local n8n sandbox (UI at http://localhost:5678)
+up: ## Start the local n8n sandbox (UI at http://localhost:5678; realtime UI->repo sync always on)
+	@[ -f node_modules/@andreapalladiokiv/n8n-sync/dist/hook.cjs ] || { echo "==> n8n-sync engine missing (node_modules/@andreapalladiokiv/n8n-sync/dist/hook.cjs) -- run 'make setup' or 'make install' (needs NODE_AUTH_TOKEN) first; the n8n container mounts it for the realtime hook"; exit 1; }
 	docker compose up -d
 
 down: ## Stop containers (keeps data)
@@ -59,6 +60,12 @@ normalize: ## Re-normalize all workflow JSON in place
 
 projects: ## List the target's n8n projects (pick an id for N8N_PROJECT_ID)
 	./bin/n8n-sync projects
+
+creds-load: ## Load shared TEST credentials from credentials.local.json into local n8n (paste it from PrivateBin first)
+	./bin/n8n-sync creds-load
+
+creds-export: ## Print this instance's credentials (decrypted) to stdout -- paste into PrivateBin to share
+	./bin/n8n-sync creds-export
 
 reset: ## DANGER: stop and delete all data (volumes)
 	docker compose down -v

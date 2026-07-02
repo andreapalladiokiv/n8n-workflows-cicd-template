@@ -3,6 +3,6 @@
   "private": true,
   "description": "Version-controlled n8n workflows; synced via @andreapalladiokiv/n8n-sync (the TS engine, from GitHub Packages).",
   "devDependencies": {
-    "@andreapalladiokiv/n8n-sync": "1.0.0"
+    "@andreapalladiokiv/n8n-sync": "^2.0.3"
   }
 }

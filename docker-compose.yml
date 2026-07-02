@@ -1,9 +1,7 @@
 name: n8n
 
 # Local n8n sandbox for developing the workflows this repo version-controls.
-# Stock n8n image + Postgres. The n8n-sync engine runs INSIDE the `n8n` container
-# (`bin/n8n-sync` docker-cp's the bundle in + `docker exec`s it), so keep the
-# service/container name `n8n`.
+# Stock n8n image + Postgres.
 #
 # Single-process (regular) mode for simplicity. Need queue mode (separate worker
 # + webhook processes + Redis)? Add EXECUTIONS_MODE=queue and the extra services.
@@ -11,10 +9,8 @@ name: n8n
 services:
   postgres:
     image: ${POSTGRES_IMAGE:-postgres:16}
-    # Fixed name for local-sandbox stability. n8n reaches Postgres via the compose
-    # service name (DB_POSTGRESDB_HOST: postgres); the folder/activation SQL itself
-    # runs INSIDE the n8n container via node + the bundled pg module (n8n's own
-    # DB_POSTGRESDB_* env), not psql against this container.
+    # Fixed name so the SAME `docker exec $N8N_PG_CONTAINER` works locally and on
+    # the remote if you ever need to poke the DB directly.
     container_name: ${N8N_PG_CONTAINER:-n8n-postgres}
     restart: unless-stopped
     environment:
@@ -34,6 +30,10 @@ services:
     # Name from .env (N8N_CONTAINER) so the SAME `docker exec $N8N_CONTAINER` works
     # locally and on the remote — only DOCKER_HOST differs (local socket vs ssh://).
     container_name: ${N8N_CONTAINER:-n8n}
+    # Rootless Docker: run as root so the in-process n8n-sync hook can write the repo
+    # (host-user-owned files map to the container's root). LOCAL sandbox only; the
+    # encryption key comes from env, so root does not affect credential decryption.
+    user: "0:0"
     restart: unless-stopped
     ports:
       - "${N8N_PORT:-5678}:5678"
@@ -55,8 +55,22 @@ services:
       N8N_SECURE_COOKIE: "false"
       N8N_DIAGNOSTICS_ENABLED: "false"
       N8N_PERSONALIZATION_ENABLED: "false"
+      # Realtime UI->repo sync (2.x in-process hook). n8n loads this at startup; every UI
+      # save fires workflow.afterCreate/afterUpdate/afterDelete -> the hook maintains
+      # workflow-ids.json and runs `export` IN-PROCESS (reusing n8n's own DataSource --
+      # no subprocess, no pg/CLI/REST), debounced + serialized, into ./workflows.
+      EXTERNAL_HOOK_FILES: /opt/n8n-sync/hook.cjs
+      # Writable scope file via the /repo dir-mount (a single-file mount would orphan on
+      # host inode replacement -- git checkout/pull, atomic write-then-rename).
+      SCOPE_FILE: /repo/workflow-ids.json
+      WORKFLOWS_DIR: /repo/workflows
+      NODE_OPTIONS: --require /opt/n8n-sync/preload.cjs
     volumes:
       - n8n_data:/home/node/.n8n
+      # the npm-installed engine dist (self-contained hook.cjs), read-only
+      - ./node_modules/@andreapalladiokiv/n8n-sync/dist:/opt/n8n-sync:ro
+      # whole repo as a DIRECTORY mount so the hook can maintain workflow-ids.json
+      - .:/repo
     depends_on:
       postgres:
         condition: service_healthy
